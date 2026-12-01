@@ -1,7 +1,7 @@
 -- Standalone Blox Fruits Tradable Inventory -> Discord Webhook Sender
 -- Only scans tradable Perms/Gamepasses, Limited Skins/Banners, and Physical Fruits from ItemList.
 
-local WEBHOOK_URL = "YOUR_DISCORD_WEBHOOK_URL_HERE" -- Placeholder
+local WEBHOOK_URL = "https://discord.com/api/webhooks/1573609152549224509/TgrDN2kKASX7-U6mNDfxTZPpzGMXgG5NpzBjH9lGeS3-MDjFmp2aOS6vgUOCKDSBb_WK" -- Placeholder
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
