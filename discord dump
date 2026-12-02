@@ -1,38 +1,555 @@
-local WEBHOOK_URL = "https://discord.com/api/webhooks/1573609152549224509/TgrDN2kKASX7-U6mNDfxTZPpzGMXgG5NpzBjH9lGeS3-MDjFmp2aOS6vgUOCKDSBb_WK"
-local LP = game:GetService("Players").LocalPlayer
-local Http = game:GetService("HttpService")
+--[[
+	Blox Fruits Tradable Inventory Scanner -> Discord Webhook
+	Dynamic Key-Based Resolution via ItemConfig.Data.Inventory
 
-local lines = { "=== ZERO-REQUIRE GUI PROBE ===" }
-local pg = LP and LP:FindFirstChild("PlayerGui")
-if pg then
-	for _, sg in ipairs(pg:GetChildren()) do
-		table.insert(lines, "ScreenGui: " .. sg.Name .. " (Enabled=" .. tostring(sg:IsA("ScreenGui") and sg.Enabled or "n/a") .. ")")
+	Tag mapping verified against live Blox Fruits data:
+	- [Redeemable-*] (+ Gamepass IDs) -> Perms
+	- [PhysicalMoveset-*] (non-base fruit variants) -> Limited Skins
+	- [PhysicalMoveset-*] (base fruits) -> Fruits
+	- [Moveset-*], [Skin-*], [Item-*], [Accessory-*], [Fish-*] -> Ignored
+]]
+
+--====================================================================--
+-- CONFIGURATION
+--====================================================================--
+local CONFIG = {
+	WebhookUrl = "https://discord.com/api/webhooks/1573609152549224509/TgrDN2kKASX7-U6mNDfxTZPpzGMXgG5NpzBjH9lGeS3-MDjFmp2aOS6vgUOCKDSBb_WK",
+	Username = "Blox Fruits Inventory Scanner",
+	AvatarUrl = "",
+	EmbedColor = 0x3B82F6,
+	MaxFieldChars = 1000,
+	IncludeEmptySections = true,
+	PrintDebugSummary = true,
+}
+
+--====================================================================--
+-- SERVICES & EXECUTOR HELPERS
+--====================================================================--
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+local function getHttpRequest()
+	local candidates = {
+		request,
+		http_request,
+		syn and syn.request,
+		http and http.request,
+		fluxus and fluxus.request,
+	}
+	for _, fn in ipairs(candidates) do
+		if type(fn) == "function" then
+			return fn
+		end
 	end
-	for _, d in ipairs(pg:GetDescendants()) do
-		if d:IsA("ScrollingFrame") then
-			local items = {}
-			for _, c in ipairs(d:GetChildren()) do
-				if not c:IsA("UILayout") and not c:IsA("UIPadding") and #items < 10 then
-					local lbls = {}
-					for _, t in ipairs(c:GetDescendants()) do
-						if t:IsA("TextLabel") and t.Text ~= "" and #t.Text < 30 then
-							table.insert(lbls, t.Text)
-						end
+	return nil
+end
+
+local function trim(str)
+	return (tostring(str or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+--====================================================================--
+-- DYNAMIC ITEMCONFIG RESOLVER
+--====================================================================--
+local GAMEPASS_IDS = {
+	[233] = { section = "Perms", order = 101, name = "Fruit Notifier" },
+	[255] = { section = "Perms", order = 102, name = "Dark Blade" },
+	[235] = { section = "Perms", order = 103, name = "+1 Fruit Storage" },
+	[234] = { section = "Perms", order = 104, name = "2x Mastery" },
+	[242] = { section = "Perms", order = 105, name = "2x Money" },
+	[244] = { section = "Perms", order = 106, name = "2x Boss Drops" },
+	[245] = { section = "Perms", order = 107, name = "Fast Boats" },
+	[844] = { section = "Perms", order = 108, name = "Permanent Dragon Token" },
+	[240] = { section = "Perms", order = 109, name = "Dragon Token (Tradable)" },
+}
+
+-- Standard base physical fruits (separated from limited skin variants inside [PhysicalMoveset-*])
+local BASE_FRUITS = {
+	["dragon (west)"] = 2001,
+	["dragon (east)"] = 2002,
+	["dragon"] = 2003,
+	["dragon (classic)"] = 2004,
+	["control"] = 2005,
+	["kitsune"] = 2006,
+	["magnet"] = 2007,
+	["yeti"] = 2008,
+	["tiger"] = 2009,
+	["leopard"] = 2010,
+	["spirit"] = 2011,
+	["soul"] = 2012,
+	["gas"] = 2013,
+	["venom"] = 2014,
+	["shadow"] = 2015,
+	["dough"] = 2016,
+	["t-rex"] = 2017,
+	["mammoth"] = 2018,
+	["gravity"] = 2019,
+	["blizzard"] = 2101,
+	["pain"] = 2102,
+	["lightning"] = 2103,
+	["rumble"] = 2104,
+	["portal"] = 2105,
+	["door"] = 2106,
+	["phoenix"] = 2107,
+	["sound"] = 2108,
+	["spider"] = 2109,
+	["creation"] = 2110,
+	["barrier"] = 2111,
+	["love"] = 2112,
+	["love2"] = 2113,
+	["buddha"] = 2114,
+	["quake"] = 2115,
+	["magma"] = 2201,
+	["ghost"] = 2202,
+	["rubber"] = 2203,
+	["light"] = 2204,
+	["diamond"] = 2301,
+	["eagle"] = 2302,
+	["falcon"] = 2303,
+	["dark"] = 2304,
+	["sand"] = 2305,
+	["ice"] = 2306,
+	["flame"] = 2307,
+	["spike"] = 2401,
+	["smoke"] = 2402,
+	["bomb"] = 2403,
+	["spring"] = 2404,
+	["blade"] = 2405,
+	["spin"] = 2406,
+	["rocket"] = 2407,
+}
+
+-- Non-tradable / non-fruit IDs to exclude
+local EXCLUDED_IDS = {
+	[190] = true, [1250] = true,
+	[238] = true, [239] = true, [384] = true, [841] = true,
+	[395] = true, [396] = true, [397] = true, [398] = true, [857] = true, [858] = true,
+}
+
+local function loadInventoryConfig()
+	local cfg = ReplicatedStorage:FindFirstChild("ItemConfig")
+	local data = cfg and cfg:FindFirstChild("Data")
+	local invMod = data and data:FindFirstChild("Inventory")
+	if invMod and invMod:IsA("ModuleScript") then
+		local ok, tbl = pcall(require, invMod)
+		if ok and type(tbl) == "table" then
+			return tbl
+		end
+	end
+	return nil
+end
+
+local function cleanDisplayName(rawLabel, isPerm)
+	-- Strip trailing "[Tag-123]"
+	local base = trim((rawLabel:gsub("%s*%[[^%]]+%]%s*$", "")))
+
+	-- Collapse duplicated hyphen names like "Spirit-Spirit" -> "Spirit"
+	-- or "Permanent Rocket-Rocket" -> "Perm Rocket"
+	local left, right = base:match("^(.-)%-(.+)$")
+	if left and right then
+		if left == right then
+			base = left
+		elseif left:sub(-#right) == right then
+			base = left
+		end
+	end
+
+	if isPerm then
+		base = base:gsub("^Permanent%s+", "Perm ")
+		base = base:gsub("^Discounted Permanent%s+", "Perm ")
+	end
+
+	return trim(base)
+end
+
+local function classifyItem(numId, invTbl)
+	if EXCLUDED_IDS[numId] then
+		return nil
+	end
+
+	if GAMEPASS_IDS[numId] then
+		return GAMEPASS_IDS[numId]
+	end
+
+	if not invTbl then
+		return nil
+	end
+
+	local entry = invTbl[numId] or invTbl[tostring(numId)]
+	if type(entry) ~= "table" or type(entry.Id) ~= "string" then
+		return nil
+	end
+
+	local rawIdStr = trim(entry.Id)
+	-- Ignore disabled/commented entries starting with "--"
+	if rawIdStr:sub(1, 2) == "--" then
+		return nil
+	end
+
+	local tag = rawIdStr:match("%[([%a%d_]+)%-%d+%]")
+	if not tag then
+		return nil
+	end
+
+	local lowerRaw = rawIdStr:lower()
+
+	-- 1. PERMS: [Redeemable-*] permanent fruits (ignore SKIN redeemables & scrolls)
+	if tag == "Redeemable" then
+		if lowerRaw:find("skin", 1, true) or lowerRaw:find("scroll", 1, true) then
+			return nil
+		end
+		if lowerRaw:find("permanent", 1, true) or lowerRaw:find("perm", 1, true) then
+			local name = cleanDisplayName(rawIdStr, true)
+			return { section = "Perms", order = 200, name = name }
+		end
+		return nil
+	end
+
+	-- 2 & 3. [PhysicalMoveset-*] holds all stored physical fruits AND stored tradable limited skins
+	if tag == "PhysicalMoveset" then
+		local name = cleanDisplayName(rawIdStr, false)
+		local fruitOrder = BASE_FRUITS[name:lower()]
+		if fruitOrder then
+			return { section = "Fruits", order = fruitOrder, name = name }
+		end
+		return { section = "Limited Skins", order = 1000, name = name }
+	end
+
+	-- [Moveset-*] (swords/guns/fighting styles), [Skin-*] (wardrobe), [Item-*], [Accessory-*], [Fish-*] are ignored
+	return nil
+end
+
+--====================================================================--
+-- QUANTITY-ONLY INVENTORY COLLECTION
+--====================================================================--
+local function collectInventory(rawData, invTbl)
+	local totalsByKey = {} -- ["Section|Name"] = { section, order, name, count }
+	local visitedTables = {}
+
+	local function recordMatch(info, qty)
+		local bucketKey = info.section .. "|" .. info.name
+		local existing = totalsByKey[bucketKey]
+		if not existing then
+			totalsByKey[bucketKey] = {
+				section = info.section,
+				order = info.order,
+				name = info.name,
+				count = qty,
+			}
+		elseif qty > existing.count then
+			existing.count = qty
+		end
+	end
+
+	local function walk(node)
+		if type(node) ~= "table" or visitedTables[node] then
+			return
+		end
+		visitedTables[node] = true
+
+		if node.ItemId ~= nil or node.Key ~= nil then
+			local rowKey = trim(node.Key or ""):lower()
+			if rowKey == "quantity" then
+				local qty = tonumber(node.Value)
+				local numId = tonumber(node.ItemId or node.Id or node.ID)
+				if qty and qty > 0 and numId then
+					qty = math.floor(qty)
+					numId = math.floor(numId)
+					local info = classifyItem(numId, invTbl)
+					if info then
+						recordMatch(info, qty)
 					end
-					table.insert(items, c.Name .. (#lbls > 0 and ("[" .. table.concat(lbls, ",") .. "]") or ""))
 				end
 			end
-			if #items > 0 then
-				table.insert(lines, "Scroll " .. d:GetFullName():gsub("Players%.[^%.]+%.PlayerGui%.", "") .. " -> " .. table.concat(items, " | "))
+			return
+		end
+
+		for _, v in pairs(node) do
+			if type(v) == "table" then
+				walk(v)
 			end
 		end
 	end
+
+	walk(rawData)
+	return totalsByKey
 end
 
-local req = request or http_request or (http and http.request) or (syn and syn.request)
-req({
-	Url = WEBHOOK_URL,
-	Method = "POST",
-	Headers = { ["Content-Type"] = "application/json" },
-	Body = Http:JSONEncode({ content = "```\n" .. table.concat(lines, "\n"):sub(1, 1900) .. "\n```" })
-})
+--====================================================================--
+-- DISCORD WEBHOOK FORMATTING (1,000-CHAR CHUNKING & STRICT SECTION ORDER)
+--====================================================================--
+local SECTION_ORDER = { "Perms", "Limited Skins", "Fruits" }
+
+local function buildSectionBuckets(totalsByKey)
+	local buckets = {
+		["Perms"] = {},
+		["Limited Skins"] = {},
+		["Fruits"] = {},
+	}
+
+	for _, record in pairs(totalsByKey) do
+		if buckets[record.section] then
+			table.insert(buckets[record.section], record)
+		end
+	end
+
+	for _, sec in ipairs(SECTION_ORDER) do
+		table.sort(buckets[sec], function(a, b)
+			if a.order ~= b.order then
+				return a.order < b.order
+			end
+			if a.count ~= b.count then
+				return a.count > b.count
+			end
+			return a.name < b.name
+		end)
+	end
+
+	return buckets
+end
+
+local function formatItemLine(record)
+	if record.count > 1 then
+		return string.format("• %s **x%d**", record.name, record.count)
+	end
+	return string.format("• %s", record.name)
+end
+
+local function chunkLines(lines, maxChars)
+	if #lines == 0 then
+		return { "None" }
+	end
+
+	local chunks = {}
+	local current = {}
+	local currentLen = 0
+
+	for _, line in ipairs(lines) do
+		local lineLen = #line
+		local addLen = (currentLen == 0) and lineLen or (lineLen + 1)
+		if currentLen + addLen > maxChars and #current > 0 then
+			table.insert(chunks, table.concat(current, "\n"))
+			current = { line }
+			currentLen = lineLen
+		else
+			table.insert(current, line)
+			currentLen = currentLen + addLen
+		end
+	end
+
+	if #current > 0 then
+		table.insert(chunks, table.concat(current, "\n"))
+	end
+	return chunks
+end
+
+local function sumSectionItems(records)
+	local totalUnits = 0
+	for _, r in ipairs(records) do
+		totalUnits = totalUnits + r.count
+	end
+	return #records, totalUnits
+end
+
+local function buildDiscordEmbeds(buckets)
+	local fields = {}
+	local summaryParts = {}
+
+	for _, secName in ipairs(SECTION_ORDER) do
+		local records = buckets[secName]
+		local uniqueCount, totalCount = sumSectionItems(records)
+		table.insert(summaryParts, string.format("%s: %d", secName, totalCount))
+
+		if #records > 0 or CONFIG.IncludeEmptySections then
+			local lines = {}
+			for _, r in ipairs(records) do
+				table.insert(lines, formatItemLine(r))
+			end
+
+			local chunks = chunkLines(lines, CONFIG.MaxFieldChars)
+			local headerBase = string.format("%s (%d unique / %d total)", secName, uniqueCount, totalCount)
+			for idx, chunkValue in ipairs(chunks) do
+				local fieldName = (idx == 1)
+					and headerBase
+					or string.format("%s (cont. %d)", secName, idx)
+				table.insert(fields, {
+					name = fieldName,
+					value = chunkValue,
+					inline = false,
+				})
+			end
+		end
+	end
+
+	local embeds = {}
+	local currentFields = {}
+	local currentChars = 200
+	local titleText = string.format("Blox Fruits Tradable Inventory — %s", LocalPlayer.Name)
+	local descText = string.format(
+		"**Account:** `%s` (`%d`)\n**Snapshot:** <t:%d:F>\n**Totals:** %s",
+		LocalPlayer.Name,
+		LocalPlayer.UserId,
+		os.time(),
+		table.concat(summaryParts, " | ")
+	)
+
+	local function pushEmbed(fieldSlice, partIdx)
+		local embedTitle = (partIdx == 1) and titleText or string.format("%s (Part %d)", titleText, partIdx)
+		local embed = {
+			title = embedTitle,
+			color = CONFIG.EmbedColor,
+			fields = fieldSlice,
+			footer = {
+				text = "Tradable Stored Items Only • Perms -> Limited Skins -> Fruits",
+			},
+			timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+		}
+		if partIdx == 1 then
+			embed.description = descText
+		end
+		table.insert(embeds, embed)
+	end
+
+	local partIdx = 1
+	for _, f in ipairs(fields) do
+		local fChars = #f.name + #f.value
+		if (#currentFields >= 25 or (currentChars + fChars) > 5600) and #currentFields > 0 then
+			pushEmbed(currentFields, partIdx)
+			partIdx = partIdx + 1
+			currentFields = {}
+			currentChars = 150
+		end
+		table.insert(currentFields, f)
+		currentChars = currentChars + fChars
+	end
+
+	if #currentFields > 0 or #embeds == 0 then
+		pushEmbed(currentFields, partIdx)
+	end
+
+	return embeds
+end
+
+--====================================================================--
+-- REMOTE QUERY & WEBHOOK DISPATCH
+--====================================================================--
+local function findGetAllItemValuesRemote()
+	local modules = ReplicatedStorage:FindFirstChild("Modules")
+	local net = modules and modules:FindFirstChild("Net")
+	local rf = net and net:FindFirstChild("RF/GetAllItemValues")
+	if rf and rf:IsA("RemoteFunction") then
+		return rf
+	end
+	local fallback = ReplicatedStorage:FindFirstChild("RF/GetAllItemValues", true)
+	if fallback and fallback:IsA("RemoteFunction") then
+		return fallback
+	end
+	return nil
+end
+
+local function postWebhook(embeds)
+	if CONFIG.WebhookUrl == "" or CONFIG.WebhookUrl == "YOUR_DISCORD_WEBHOOK_URL" then
+		warn("[BF Scanner] Set CONFIG.WebhookUrl before running webhook upload.")
+		return false
+	end
+
+	local reqFn = getHttpRequest()
+	if not reqFn then
+		warn("[BF Scanner] No supported HTTP request function found (Solara/Xeno request API missing).")
+		return false
+	end
+
+	for i = 1, #embeds, 10 do
+		local batch = {}
+		for j = i, math.min(i + 9, #embeds) do
+			table.insert(batch, embeds[j])
+		end
+
+		local payload = {
+			username = CONFIG.Username,
+			embeds = batch,
+		}
+		if CONFIG.AvatarUrl ~= "" then
+			payload.avatar_url = CONFIG.AvatarUrl
+		end
+
+		local ok, res = pcall(reqFn, {
+			Url = CONFIG.WebhookUrl,
+			Method = "POST",
+			Headers = {
+				["Content-Type"] = "application/json",
+			},
+			Body = HttpService:JSONEncode(payload),
+		})
+
+		if not ok then
+			warn("[BF Scanner] Webhook request failed:", tostring(res))
+			return false
+		end
+
+		local status = type(res) == "table" and (res.StatusCode or res.status) or nil
+		if status and (status < 200 or status >= 300) then
+			warn(string.format("[BF Scanner] Discord returned HTTP %s: %s", tostring(status), tostring(res.Body or "")))
+			return false
+		end
+	end
+
+	return true
+end
+
+local function runScanner()
+	local invTbl = loadInventoryConfig()
+	if not invTbl then
+		warn("[BF Scanner] Could not load ReplicatedStorage.ItemConfig.Data.Inventory.")
+		return
+	end
+
+	local rf = findGetAllItemValuesRemote()
+	if not rf then
+		warn("[BF Scanner] RF/GetAllItemValues RemoteFunction not found in ReplicatedStorage.")
+		return
+	end
+
+	local ok, rawValues = pcall(function()
+		return rf:InvokeServer()
+	end)
+
+	if not ok or type(rawValues) ~= "table" then
+		warn("[BF Scanner] Failed to invoke RF/GetAllItemValues:", tostring(rawValues))
+		return
+	end
+
+	local totals = collectInventory(rawValues, invTbl)
+	local buckets = buildSectionBuckets(totals)
+	local embeds = buildDiscordEmbeds(buckets)
+
+	if CONFIG.PrintDebugSummary then
+		print("=== BLOX FRUITS TRADABLE INVENTORY SNAPSHOT ===")
+		for _, secName in ipairs(SECTION_ORDER) do
+			local records = buckets[secName]
+			local uniqueCount, totalCount = sumSectionItems(records)
+			print(string.format("[%s] (%d unique / %d total)", secName, uniqueCount, totalCount))
+			if #records == 0 then
+				print("  None")
+			else
+				for _, r in ipairs(records) do
+					print("  " .. formatItemLine(r))
+				end
+			end
+		end
+	end
+
+	local sent = postWebhook(embeds)
+	if sent then
+		print("[BF Scanner] Snapshot posted to Discord webhook successfully.")
+	end
+end
+
+runScanner()
